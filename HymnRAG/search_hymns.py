@@ -9,8 +9,7 @@ from pathlib import Path
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from fastembed import TextEmbedding
-from fastembed.common.model_description import PoolingType, ModelSource
+from sentence_transformers import SentenceTransformer
 
 
 # =====================================
@@ -49,6 +48,7 @@ TOP_K = 5
 
 ROOT = Path(__file__).resolve().parent
 
+
 # =====================================
 # 2. 매일미사 가져오기
 # =====================================
@@ -79,7 +79,7 @@ sections = missa["sections"]
 
 
 # =====================================
-# 3. 경량 임베딩 모델 불러오기
+# 3. BGE-M3 임베딩 모델 불러오기
 # =====================================
 
 embedding_dir = ROOT / "embeddings"
@@ -90,30 +90,18 @@ model_info = json.loads(
     )
 )
 
-MODEL_NAME = "Xenova/multilingual-e5-small"
+MODEL_NAME = "BAAI/bge-m3"
 
+# 성가 임베딩 생성 모델과 검색 모델 일치 여부 확인
 if model_info.get("model") != MODEL_NAME:
     raise ValueError(
         "성가 임베딩 모델과 검색 모델이 일치하지 않습니다. "
-        "embed_hymns.py를 다시 실행해 주세요."
+        "python embed_hymns.py를 실행해 "
+        "BGE-M3 임베딩을 다시 생성해 주세요."
     )
 
-# FastEmbed 사용자 정의 모델 등록
-TextEmbedding.add_custom_model(
-    model=MODEL_NAME,
-    pooling=PoolingType.MEAN,
-    normalization=True,
-    sources=ModelSource(hf=MODEL_NAME),
-    dim=384,
-    model_file="onnx/model_quantized.onnx",
-)
-
-
-# ONNX 기반 경량 모델 실행
-model = TextEmbedding(
-    model_name=MODEL_NAME,
-    threads=1
-)
+# BGE-M3 모델 실행
+model = SentenceTransformer(MODEL_NAME)
 
 # 사전에 생성한 성가 임베딩 불러오기
 hymn_vectors = np.load(
@@ -126,14 +114,23 @@ hymns = json.loads(
     )
 )
 
+# 성가 벡터와 메타데이터 개수 확인
 if len(hymn_vectors) != len(hymns):
     raise ValueError(
         "성가 벡터와 메타데이터 개수가 다릅니다."
     )
 
-if hymn_vectors.ndim != 2 or hymn_vectors.shape[1] != 384:
+# BGE-M3 벡터 차원 확인
+if hymn_vectors.ndim != 2 or hymn_vectors.shape[1] != 1024:
     raise ValueError(
-        "성가 벡터 차원이 E5-small 모델과 일치하지 않습니다."
+        "성가 벡터 차원이 BGE-M3 모델과 일치하지 않습니다. "
+        "embed_hymns.py를 다시 실행해 주세요."
+    )
+
+if model_info.get("dimension") != 1024:
+    raise ValueError(
+        "model_info.json의 벡터 차원이 "
+        "BGE-M3와 일치하지 않습니다."
     )
 
 # 코사인 유사도 계산을 위한 정규화
@@ -154,19 +151,18 @@ hymn_vectors = hymn_vectors / np.maximum(
 
 def encode_query(text):
     """
-    E5 모델을 이용하여 전례문을 벡터로 변환한다.
-    검색 문장에는 query: 접두어를 사용한다.
+    BGE-M3 모델을 이용하여 전례문을 벡터로 변환한다.
+    E5 전용 query: 접두어는 사용하지 않는다.
     """
 
-    vectors = list(
-        model.embed(
-            ["query: " + text],
-            batch_size=1
-        )
+    vector = model.encode(
+        text,
+        normalize_embeddings=True,
+        convert_to_numpy=True
     )
 
     vector = np.asarray(
-        vectors[0],
+        vector,
         dtype=np.float32
     )
 
@@ -242,7 +238,7 @@ def search_hymns(position, config):
         if not text or weight <= 0:
             continue
 
-        # E5 모델로 전례문 임베딩
+        # BGE-M3 모델로 전례문 임베딩
         vector = encode_query(text)
 
         vectors.append(vector)
@@ -397,6 +393,9 @@ def search_hymns(position, config):
 
             "bible_penalty":
                 bonuses["bible_penalty"],
+
+            "mary_bonus":
+                bonuses["mary_bonus"],
 
             "final_score": round(
                 float(final_scores[idx]), 4
