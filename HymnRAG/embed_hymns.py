@@ -3,28 +3,15 @@ import json
 import numpy as np
 from pathlib import Path
 
-from fastembed import TextEmbedding
-from fastembed.common.model_description import PoolingType, ModelSource
+from sentence_transformers import SentenceTransformer
 
 
-# 사용할 경량 임베딩 모델
-MODEL_NAME = "Xenova/multilingual-e5-small"
+# 사용할 임베딩 모델
+MODEL_NAME = "BAAI/bge-m3"
 
-TextEmbedding.add_custom_model(
-    model=MODEL_NAME,
-    pooling=PoolingType.MEAN,
-    normalization=True,
-    sources=ModelSource(hf=MODEL_NAME),
-    dim=384,
-    model_file="onnx/model_quantized.onnx",
-)
+# BGE-M3 모델 불러오기
+model = SentenceTransformer(MODEL_NAME)
 
-
-# 모델 불러오기
-model = TextEmbedding(
-    model_name=MODEL_NAME,
-    threads=1
-)
 
 # 경로 설정
 ROOT = Path(__file__).resolve().parent
@@ -54,9 +41,6 @@ for file in sorted(hymn_dir.glob("*.json")):
             f"가사: {hymn['lyrics']}"
         )
 
-        # E5 모델의 문서용 접두어
-        text = "passage: " + text
-
         hymns.append({
             "hymn_id": hymn_id,
             "book": book_name,
@@ -68,13 +52,24 @@ for file in sorted(hymn_dir.glob("*.json")):
 if not hymns:
     raise ValueError("성가 JSON 파일이 비어 있습니다.")
 
-# FastEmbed로 모든 성가 임베딩 생성
-# generator 결과를 NumPy 배열로 변환
-embeddings = np.stack(
-    list(model.embed(texts, batch_size=8))
-).astype(np.float32)
+# BGE-M3로 모든 성가 임베딩 생성
+embeddings = model.encode(
+    texts,
+    batch_size=16,
+    show_progress_bar=True,
+    normalize_embeddings=True,
+    convert_to_numpy=True
+)
+
+# float32 형식으로 변환
+embeddings = np.asarray(
+    embeddings,
+    dtype=np.float32
+)
 
 # 코사인 유사도 계산을 위한 벡터 정규화
+# normalize_embeddings=True로 이미 정규화되지만
+# 기존 코드와 동일한 안정성을 위해 유지
 norms = np.linalg.norm(
     embeddings,
     axis=1,
@@ -104,9 +99,7 @@ np.save(
     json.dumps(
         {
             "model": MODEL_NAME,
-            "dimension": int(embeddings.shape[1]),
-            "document_prefix": "passage: ",
-            "query_prefix": "query: "
+            "dimension": int(embeddings.shape[1])
         },
         ensure_ascii=False,
         indent=2
