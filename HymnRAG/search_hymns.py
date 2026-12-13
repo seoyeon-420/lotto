@@ -92,7 +92,6 @@ model_info = json.loads(
 
 MODEL_NAME = "BAAI/bge-m3"
 
-# 성가 임베딩 생성 모델과 검색 모델 일치 여부 확인
 if model_info.get("model") != MODEL_NAME:
     raise ValueError(
         "성가 임베딩 모델과 검색 모델이 일치하지 않습니다. "
@@ -103,7 +102,7 @@ if model_info.get("model") != MODEL_NAME:
 # BGE-M3 모델 실행
 model = SentenceTransformer(MODEL_NAME)
 
-# 사전에 생성한 성가 임베딩 불러오기
+# 성가 임베딩 불러오기
 hymn_vectors = np.load(
     embedding_dir / "hymn_vectors.npy"
 ).astype(np.float32)
@@ -114,14 +113,15 @@ hymns = json.loads(
     )
 )
 
-# 성가 벡터와 메타데이터 개수 확인
+if hymn_vectors.ndim != 2:
+    raise ValueError("성가 벡터는 2차원 배열이어야 합니다.")
+
 if len(hymn_vectors) != len(hymns):
     raise ValueError(
         "성가 벡터와 메타데이터 개수가 다릅니다."
     )
 
-# BGE-M3 벡터 차원 확인
-if hymn_vectors.ndim != 2 or hymn_vectors.shape[1] != 1024:
+if hymn_vectors.shape[1] != 1024:
     raise ValueError(
         "성가 벡터 차원이 BGE-M3 모델과 일치하지 않습니다. "
         "embed_hymns.py를 다시 실행해 주세요."
@@ -151,8 +151,7 @@ hymn_vectors = hymn_vectors / np.maximum(
 
 def encode_query(text):
     """
-    BGE-M3 모델을 이용하여 전례문을 벡터로 변환한다.
-    E5 전용 query: 접두어는 사용하지 않는다.
+    BGE-M3 모델로 전례문을 벡터로 변환한다.
     """
 
     vector = model.encode(
@@ -195,7 +194,6 @@ def search_hymns(position, config):
     BIBLE_PENALTY = 0.03
     MARY_BONUS = 0.03
 
-    # 입력 날짜에서 월 추출
     is_may = date[4:6] == "05"
 
     SEASONS = [
@@ -203,9 +201,16 @@ def search_hymns(position, config):
         "위령", "성령", "성심"
     ]
 
+    # 추천 순위 계산에 사용할 벡터
     vectors = []
     weights = []
     used_sections = []
+
+    # NEW: 각 전례문의 독립 벡터 저장
+    section_vectors = {}
+
+    # NEW: 선택했지만 실제 텍스트가 없는 항목 기록
+    missing_sections = []
 
     if not config:
         raise ValueError(
@@ -213,13 +218,15 @@ def search_hymns(position, config):
         )
 
     if any(
-        not isinstance(w, (int, float))
+        isinstance(w, bool)
+        or not isinstance(w, (int, float))
         or not np.isfinite(w)
         or w < 0
         for w in config.values()
     ):
         raise ValueError(
-            f"{position}: 가중치는 0 이상의 유한한 숫자여야 합니다."
+            f"{position}: 가중치는 0 이상의 "
+            "유한한 숫자여야 합니다."
         )
 
     if sum(config.values()) <= 0:
@@ -227,32 +234,48 @@ def search_hymns(position, config):
             f"{position}: 가중치 합계가 0보다 커야 합니다."
         )
 
-    # 1. 전례문별 임베딩
+    # =====================================
+    # 5-1. 선택한 전례문을 각각 임베딩
+    # =====================================
+
     for section, weight in config.items():
 
         if section == "celebration":
-            text = missa.get("celebration", "").strip()
+            text = missa.get("celebration", "")
         else:
-            text = sections.get(section, "").strip()
+            text = sections.get(section, "")
 
-        if not text or weight <= 0:
+        text = str(text or "").strip()
+
+        if not text:
+            missing_sections.append(section)
             continue
 
-        # BGE-M3 모델로 전례문 임베딩
+        # NEW: 가중치와 관계없이 개별 임베딩 생성
         vector = encode_query(text)
+        section_vectors[section] = vector
 
-        vectors.append(vector)
-        weights.append(weight)
-        used_sections.append(section)
+        # 기존 추천 순위에는 양수 가중치만 반영
+        if weight > 0:
+            vectors.append(vector)
+            weights.append(weight)
+            used_sections.append(section)
 
     if not vectors:
         return {
             "position": position,
             "used_sections": [],
+            "analyzed_sections": list(
+                section_vectors.keys()
+            ),
+            "missing_sections": missing_sections,
             "recommendations": []
         }
 
-    # 2. 사용자 가중치를 반영한 평균 벡터
+    # =====================================
+    # 5-2. 기존 가중 평균 검색 벡터
+    # =====================================
+
     query_vector = np.average(
         np.array(vectors, dtype=np.float32),
         axis=0,
@@ -266,10 +289,13 @@ def search_hymns(position, config):
 
     query_vector = query_vector / norm
 
-    # 3. 전체 성가와 코사인 유사도 계산
+    # 기존 방식: 전체 성가와 코사인 유사도
     similarity_scores = hymn_vectors @ query_vector
 
-    # 4. 전례 시기 확인
+    # =====================================
+    # 5-3. 전례 시기 확인
+    # =====================================
+
     celebration = missa.get("celebration", "")
 
     matched_seasons = [
@@ -279,7 +305,10 @@ def search_hymns(position, config):
 
     is_martyr = "순교" in celebration
 
-    # 5. 성가별 가중치 적용
+    # =====================================
+    # 5-4. 기존 카테고리 가점 계산
+    # =====================================
+
     target_category = CATEGORY_MAP[position]
 
     final_scores = similarity_scores.copy()
@@ -301,14 +330,12 @@ def search_hymns(position, config):
         else:
             categories = []
 
-        # 미사 순서별 카테고리 가점
         category_bonus = (
             CATEGORY_BONUS
             if target_category in categories
             else 0.0
         )
 
-        # 전례 시기 가점
         season_bonus = 0.0
 
         if position in ("입당", "파견"):
@@ -317,7 +344,6 @@ def search_hymns(position, config):
                 for season in matched_seasons
             )
 
-        # 순교자 관련 가점
         martyr_bonus = 0.0
 
         if is_martyr and position in ("입당", "파견"):
@@ -326,14 +352,12 @@ def search_hymns(position, config):
                 for cat in ("성인", "위령")
             )
 
-        # 성서 카테고리 감점
         bible_penalty = (
             -BIBLE_PENALTY
             if "성서" in categories
             else 0.0
         )
 
-        # 5월 성모 카테고리 가점
         mary_bonus = 0.0
 
         if position in ("입당", "파견"):
@@ -358,12 +382,14 @@ def search_hymns(position, config):
             "mary_bonus": mary_bonus
         })
 
-    # 6. 최종 점수 정렬
+    # =====================================
+    # 5-5. 기존 최종 추천 순위 계산
+    # =====================================
+
     top_indices = np.argsort(
         final_scores
     )[::-1][:TOP_K]
 
-    # 7. 추천 결과 생성
     recommendations = []
 
     for idx in top_indices:
@@ -372,6 +398,38 @@ def search_hymns(position, config):
 
         hymn = hymns[idx]
         bonuses = bonus_details[idx]
+
+        # =====================================
+        # NEW: 전례문별 독립 의미 유사도
+        # =====================================
+
+        section_similarity = {}
+
+        for section, vector in section_vectors.items():
+
+            # 가중치를 사용하지 않고
+            # 전례문과 해당 성가를 직접 비교
+            cosine = float(
+                hymn_vectors[idx] @ vector
+            )
+
+            # 부동소수점 오차 방지
+            cosine = float(
+                np.clip(cosine, -1.0, 1.0)
+            )
+
+            section_similarity[section] = {
+                "cosine_similarity": round(
+                    cosine, 4
+                ),
+                "display_score": round(
+                    cosine * 100, 1
+                )
+            }
+
+        # =====================================
+        # 기존 결과 + 새 분석 결과 저장
+        # =====================================
 
         recommendations.append({
             "hymn_id": hymn["hymn_id"],
@@ -399,16 +457,31 @@ def search_hymns(position, config):
 
             "final_score": round(
                 float(final_scores[idx]), 4
-            )
+            ),
+
+            # NEW: 전례문별 유사도 결과
+            "section_similarity": section_similarity
         })
 
-    # 8. 결과 반환
+    # =====================================
+    # 5-6. 결과 반환
+    # =====================================
+
     return {
         "position": position,
         "celebration": celebration,
         "matched_seasons": matched_seasons,
         "is_martyr": is_martyr,
         "used_sections": used_sections,
+
+        # NEW: 개별 유사도를 분석한 전례문
+        "analyzed_sections": list(
+            section_vectors.keys()
+        ),
+
+        # NEW: 전례문 데이터 누락 확인
+        "missing_sections": missing_sections,
+
         "recommendations": recommendations
     }
 
@@ -429,19 +502,44 @@ for position, config in SEARCH_CONFIG.items():
     results[position] = result
 
     print(f"\n===== {position} 성가 =====")
+
     print(
-        "참조 항목:",
-        ", ".join(result["used_sections"])
+        "추천에 반영된 전례문:",
+        ", ".join(result["used_sections"]) or "없음"
     )
+
+    print(
+        "개별 유사도 분석 전례문:",
+        ", ".join(result["analyzed_sections"]) or "없음"
+    )
+
+    if result["missing_sections"]:
+        print(
+            "원문 누락:",
+            ", ".join(result["missing_sections"])
+        )
 
     for rank, hymn in enumerate(
         result["recommendations"], 1
     ):
+
         print(
-            f"{rank}. {hymn['hymn_id']} "
+            f"\n{rank}. {hymn['hymn_id']} "
             f"{hymn['title']} "
-            f"({hymn['similarity']:.4f})"
+            f"(최종 점수: {hymn['final_score']:.4f})"
         )
+
+        # NEW: 개별 전례문별 분석 결과 출력
+        for section, score in hymn[
+            "section_similarity"
+        ].items():
+
+            print(
+                f"   {section}: "
+                f"{score['display_score']:.1f}점 "
+                f"(코사인 유사도: "
+                f"{score['cosine_similarity']:.4f})"
+            )
 
 
 # =====================================
